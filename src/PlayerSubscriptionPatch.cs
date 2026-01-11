@@ -10,10 +10,21 @@ namespace ToasterHeresMyMods;
 
 public static class PlayerSubscriptionPatch
 {
-    static Dictionary<ulong, ulong[]> playersConnectingWithMods = new Dictionary<ulong, ulong[]>();
-    static Dictionary<ulong, ItemDetails> modDetails = new Dictionary<ulong, ItemDetails>();
-    private static List<ulong> donePlayers = new List<ulong>();
-    
+    private const float TimeoutSeconds = 10f;
+
+    private class PendingPlayer
+    {
+        public ulong ClientId;
+        public string Username;
+        public int PlayerNumber;
+        public ulong[] ModIds;
+        public HashSet<ulong> PendingModIds;
+        public DateTime ConnectionTime;
+    }
+
+    private static readonly Dictionary<ulong, PendingPlayer> pendingPlayers = new();
+    private static readonly Dictionary<ulong, ItemDetails> modDetails = new();
+
     public static void Setup()
     {
         EventManager.Instance.AddEventListener("Event_Client_OnItemDetails", new Action<Dictionary<string, object>>(OnItemDetails));
@@ -22,100 +33,119 @@ public static class PlayerSubscriptionPatch
     public static void Destroy()
     {
         EventManager.Instance.RemoveEventListener("Event_Client_OnItemDetails", new Action<Dictionary<string, object>>(OnItemDetails));
+        pendingPlayers.Clear();
     }
 
-    public static void OnItemDetails(Dictionary<string, object> message)
+    private static void OnItemDetails(Dictionary<string, object> message)
     {
-        ulong num = (ulong)message["id"];
+        ulong modId = (ulong)message["id"];
         string modTitle = (string)message["title"];
         string modDescription = (string)message["description"];
         string modPreviewUrl = (string)message["previewUrl"];
 
-        modDetails[num] = new ItemDetails
+        modDetails[modId] = new ItemDetails
         {
             Title = modTitle,
             Description = modDescription,
             PreviewUrl = modPreviewUrl
         };
 
-        foreach (ulong clientId in playersConnectingWithMods.Keys)
+        // Only check players who were waiting for this specific mod
+        List<ulong> playersToAnnounce = new();
+        foreach (var kvp in pendingPlayers)
         {
-            CheckIfHaveAllPlayersModsDetails(clientId);
-        }
-
-        // Hack because we are enumerating playersConnectingWithMods above
-        for (int i = 0; i < donePlayers.Count; i++)
-        {
-            playersConnectingWithMods.Remove(donePlayers[i]);
-        }
-        donePlayers.Clear();
-    }
-
-    public static void CheckIfHaveAllPlayersModsDetails(ulong clientId)
-    {
-        int haveTitleForModCount = 0;
-        foreach (ulong modId in playersConnectingWithMods[clientId])
-        {
-            if (modDetails.ContainsKey(modId) || modId < 2500000000)
+            var pending = kvp.Value;
+            if (pending.PendingModIds.Remove(modId) && pending.PendingModIds.Count == 0)
             {
-                haveTitleForModCount++;
-                continue;
+                playersToAnnounce.Add(kvp.Key);
             }
-            
-            return;
         }
-        
-        if (haveTitleForModCount == playersConnectingWithMods[clientId].Length)
+
+        foreach (ulong clientId in playersToAnnounce)
         {
-            SayPlayersMods(clientId);
-            return;
+            AnnouncePlayerMods(clientId);
+        }
+
+        // Also check for any timed-out players
+        CheckForTimeouts();
+    }
+
+    private static void CheckForTimeouts()
+    {
+        DateTime now = DateTime.UtcNow;
+        List<ulong> timedOutPlayers = new();
+
+        foreach (var kvp in pendingPlayers)
+        {
+            if ((now - kvp.Value.ConnectionTime).TotalSeconds >= TimeoutSeconds)
+            {
+                timedOutPlayers.Add(kvp.Key);
+            }
+        }
+
+        foreach (ulong clientId in timedOutPlayers)
+        {
+            var pending = pendingPlayers[clientId];
+            Plugin.Log($"Timeout waiting for mod details for {pending.Username}, announcing with available info.");
+            AnnouncePlayerMods(clientId);
         }
     }
-    
-    public static void SayPlayersMods(ulong playerClientId)
+
+    private static void AnnouncePlayerMods(ulong clientId)
     {
-        string output = "";
-        int localModCount = 0;
-        for (int i = 0; i < playersConnectingWithMods[playerClientId].Length; i++)
+        if (!pendingPlayers.TryGetValue(clientId, out var pending))
+            return;
+
+        pendingPlayers.Remove(clientId);
+
+        // Verify player is still connected
+        Player player = PlayerManager.Instance.GetPlayerByClientId(clientId);
+        if (player == null)
         {
-            ulong modId = playersConnectingWithMods[playerClientId][i];
+            Plugin.Log($"Player {pending.Username} disconnected before mods could be announced.");
+            return;
+        }
+
+        ulong[] modIds = pending.ModIds;
+        UIChat chat = UIChat.Instance;
+
+        if (modIds.Length == 0)
+        {
+            chat.Server_SendSystemChatMessage($"<size=14>{chat.WrapPlayerUsername(player)} has no mods.</size>");
+            Plugin.Log($"#{pending.PlayerNumber} {pending.Username} has no mods.");
+            return;
+        }
+
+        List<string> modNames = new();
+        int localModCount = 0;
+
+        foreach (ulong modId in modIds)
+        {
             if (modId < 2500000000)
             {
                 localModCount++;
             }
+            else if (modDetails.TryGetValue(modId, out var details))
+            {
+                string title = !string.IsNullOrEmpty(details.Title) ? details.Title : "<i>Unknown private mod</i>";
+                modNames.Add(title);
+            }
             else
             {
-                if (i < playersConnectingWithMods[playerClientId].Length - 1)
-                {
-                    output += modDetails[modId].Title + ", ";
-                }
-                else
-                {
-                    output += modDetails[modId].Title;
-                }
+                modNames.Add("<i>Unknown mod</i>");
             }
         }
 
+        string output = string.Join(", ", modNames);
         if (localModCount > 0)
         {
-            output += $"{(output != "" ? ", & " : "")}{localModCount} local mod{(localModCount != 1 ? "s" : "")}";
+            string localModText = $"{localModCount} local mod{(localModCount != 1 ? "s" : "")}";
+            output = modNames.Count > 0 ? $"{output}, & {localModText}" : localModText;
         }
-        
-        UIChat chat = UIChat.Instance;
-        PlayerManager pm = PlayerManager.Instance;
-        Player player = pm.GetPlayerByClientId(playerClientId);
-        
-        if (playersConnectingWithMods[playerClientId].Length == 0)
-        {
-            chat.Server_SendSystemChatMessage($"<size=14>{chat.WrapPlayerUsername(player)} has no mods.</size>");
-            Plugin.Log($"#{player.Number.Value} {player.Username.Value} has no mods.");
-        }
-        else
-        {
-            chat.Server_SendSystemChatMessage($"<size=14>{chat.WrapPlayerUsername(player)} has {playersConnectingWithMods[playerClientId].Length} mod{(playersConnectingWithMods[playerClientId].Length != 1 ? "s" : "")}: {output}</size>");
-            Plugin.Log($"#{player.Number.Value} {player.Username.Value} has {playersConnectingWithMods[playerClientId].Length} mod{(playersConnectingWithMods[playerClientId].Length != 1 ? "s" : "")}: {output}");
-        }
-        donePlayers.Add(playerClientId); // Hack because we are currently enumerating playersConnectingWithMods 
+
+        string modCountText = $"{modIds.Length} mod{(modIds.Length != 1 ? "s" : "")}";
+        chat.Server_SendSystemChatMessage($"<size=14>{chat.WrapPlayerUsername(player)} has {modCountText}: {output}</size>");
+        Plugin.Log($"#{pending.PlayerNumber} {pending.Username} has {modCountText}: {output}");
     }
 
     [HarmonyPatch(typeof(Player), "Client_PlayerSubscriptionRpc")]
@@ -137,19 +167,44 @@ public static class PlayerSubscriptionPatch
             FixedString32Bytes stickBladeGoalieRedTapeSkin, int patreonLevel, int adminLevel,
             FixedString32Bytes steamId, ulong[] enabledModIds)
         {
-            Plugin.Log($"Enabled mods by {username.ToString()}: " +
+            string playerUsername = username.ToString();
+            ulong clientId = __instance.OwnerClientId;
+
+            Plugin.Log($"Enabled mods by {playerUsername}: " +
                        $"{(enabledModIds.Length == 0 ? "None" : $"{steamId.ToString()}: {string.Join(", ", enabledModIds)}")}");
 
-            ulong[] enabledModIdsToSearch = enabledModIds.Where((ulong modId) => modId > 2500000000 && !modDetails.ContainsKey(modId)).ToArray();
-            playersConnectingWithMods.Add(__instance.OwnerClientId, enabledModIds);
-
-            if (enabledModIdsToSearch.Length > 0)
+            // Find which mods we need to fetch (workshop mods not already cached)
+            HashSet<ulong> modsToFetch = new();
+            foreach (ulong modId in enabledModIds)
             {
-                SteamWorkshopManager.Instance.GetItemDetails(enabledModIdsToSearch);
+                if (modId >= 2500000000 && !modDetails.ContainsKey(modId))
+                {
+                    modsToFetch.Add(modId);
+                }
+            }
+
+            // Check for any timed-out players from previous connections
+            CheckForTimeouts();
+
+            // Store player info so we have it even if they disconnect
+            pendingPlayers[clientId] = new PendingPlayer
+            {
+                ClientId = clientId,
+                Username = playerUsername,
+                PlayerNumber = number,
+                ModIds = enabledModIds,
+                PendingModIds = modsToFetch,
+                ConnectionTime = DateTime.UtcNow
+            };
+
+            if (modsToFetch.Count > 0)
+            {
+                SteamWorkshopManager.Instance.GetItemDetails(modsToFetch.ToArray());
             }
             else
             {
-                CheckIfHaveAllPlayersModsDetails(__instance.OwnerClientId);
+                // All mods already cached, announce immediately
+                AnnouncePlayerMods(clientId);
             }
         }
     }
