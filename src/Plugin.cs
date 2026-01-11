@@ -9,7 +9,7 @@ namespace ToasterHeresMyMods;
 public class Plugin : IPuckMod
 {
     public static string MOD_NAME = "ToasterHeresMyMods";
-    public static string MOD_VERSION = "1.0.0";
+    public static string MOD_VERSION = "1.3.0";
     public static string MOD_GUID = "pw.stellaric.toaster.heresmymods";
 
     static readonly Harmony harmony = new Harmony(MOD_GUID);
