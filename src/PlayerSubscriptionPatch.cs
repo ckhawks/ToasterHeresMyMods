@@ -186,13 +186,17 @@ public static class PlayerSubscriptionPatch
             // Check for any timed-out players from previous connections
             CheckForTimeouts();
 
-            // Store player info so we have it even if they disconnect
+            // Store player info so we have it even if they disconnect.
+            // IMPORTANT: We must copy enabledModIds with .ToArray() because the game
+            // engine reuses the same array reference across multiple RPC calls. Without
+            // the copy, by the time we announce (after fetching mod details), this array
+            // could already contain a different player's mod IDs.
             pendingPlayers[clientId] = new PendingPlayer
             {
                 ClientId = clientId,
                 Username = playerUsername,
                 PlayerNumber = number,
-                ModIds = enabledModIds,
+                ModIds = enabledModIds.ToArray(),
                 PendingModIds = modsToFetch,
                 ConnectionTime = DateTime.UtcNow
             };
